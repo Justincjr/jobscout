@@ -7,21 +7,80 @@ import { ingest, parseBoard } from '../src/modules/sources/index.js';
 import { rankingStale, stageNewRanking } from '../src/modules/matching/ranking.js';
 import { recompute } from '../src/modules/matching/index.js';
 import { bumpProfile } from '../src/modules/profile/index.js';
+import { Embedder } from '../src/providers/embeddings.js';
+import { cosine } from '../src/modules/matching/embeddings.js';
+import { defaultPrefilter } from '../src/shared/schema.js';
 
 const fixtures: { repo: Repository; engine: TaskEngine }[] = [];
 const validResponse: AiTransport = async (_selection, _schema, _instruction, raw) => {
   const data = raw as { confirmedFacts: { id: string }[] };
   return { text: JSON.stringify({ score: 87, summary: 'Strong React alignment with experience to review.', strengths: [{ factId: data.confirmedFacts[0].id, factExcerpt: 'Built React dashboards.', jobExcerpt: 'Experience with React', explanation: 'Prior React dashboard work is relevant.' }], gaps: ['Python is not demonstrated.'], unknowns: ['Work mode is undisclosed.'] }), input: 100, output: 30 };
 };
-async function setup(transport: AiTransport = validResponse) {
+async function setup(transport: AiTransport = validResponse, embedder?: Embedder, topK = 25) {
   const repo = new Repository(await testDirectory()); await repo.open();
-  await repo.update(s => { Object.assign(s, confirmedState()); s.settings.aiConsent = true; s.sources.push(parseBoard('Acme', 'https://jobs.lever.co/acme')); });
-  const engine = new TaskEngine(repo, transport, async () => [incoming()]); fixtures.push({ repo, engine });
+  await repo.update(s => { Object.assign(s, confirmedState()); s.settings.aiConsent = true; s.settings.prefilter = { ...defaultPrefilter, topK }; s.sources.push(parseBoard('Acme', 'https://jobs.lever.co/acme')); });
+  const engine = new TaskEngine(repo, transport, async () => [incoming()], embedder); fixtures.push({ repo, engine });
   return { repo, engine, sourceId: repo.read().sources[0].id };
 }
 afterEach(async () => { for (const { repo, engine } of fixtures.splice(0)) { await engine.pause(); await repo.close(); await removeTestDirectory(repo.directory); } });
 
 describe('LLM ranking of new jobs only', () => {
+  it('sends only the top-K local embedding matches to the LLM and marks the rest skipped', async () => {
+    const ranked: string[] = [];
+    const embedder: Embedder = async texts => texts.map(t => t.includes('React') ? [1, 0] : [0, 1]);
+    const { repo, engine, sourceId } = await setup(async (s, schema, i, raw) => { ranked.push((raw as { job: { title: string } }).job.title); return validResponse(s, schema, i, raw); }, embedder, 2);
+    await repo.update(s => {
+      ingest(s, sourceId, [
+        incoming({ externalId: '1', title: 'Cook', description: 'Requirements\nKnife skills', url: 'https://example.com/1' }),
+        incoming({ externalId: '2', title: 'React Engineer', description: 'Requirements\nExperience with React', url: 'https://example.com/2' }),
+        incoming({ externalId: '3', title: 'Barista', description: 'Requirements\nLatte art', url: 'https://example.com/3' }),
+        incoming({ externalId: '4', title: 'Senior React Developer', description: 'Requirements\nReact and TypeScript', url: 'https://example.com/4' }),
+      ], true);
+      recompute(s);
+    });
+    await engine.start(false); await engine.idle();
+    expect(ranked.sort()).toEqual(['React Engineer', 'Senior React Developer']);
+    const state = repo.read(), title = (jobId: string) => state.snapshots.find(x => x.id === state.jobs.find(j => j.id === jobId)!.snapshotId)!.title;
+    expect(state.rankings.filter(r => r.status === 'skipped').map(r => title(r.jobId)).sort()).toEqual(['Barista', 'Cook']);
+    // A skipped job can still be ranked explicitly.
+    await engine.enqueue('rank', state.rankings.find(r => r.status === 'skipped')!.jobId); await engine.idle();
+    expect(ranked).toHaveLength(3);
+  });
+  it('falls back to local keyword scores without failing when the embedding backend is down', async () => {
+    let calls = 0;
+    const down: Embedder = async () => { throw new Error('Ollama is not reachable'); };
+    const { repo, engine, sourceId } = await setup(async (...args) => { calls++; return validResponse(...args); }, down, 1);
+    await repo.update(s => { ingest(s, sourceId, [incoming({ externalId: '1', url: 'https://example.com/1' }), incoming({ externalId: '2', title: 'Chef', description: 'Requirements\nKnife skills', url: 'https://example.com/2' })], true); recompute(s); });
+    await engine.start(false); await engine.idle();
+    expect(calls).toBe(1);
+    const state = repo.read();
+    expect(state.rankings.filter(r => r.status === 'completed')).toHaveLength(1);
+    expect(state.rankings.filter(r => r.status === 'skipped')).toHaveLength(1);
+  });
+  it('computes cosine similarity', () => {
+    expect(cosine([1, 0], [1, 0])).toBeCloseTo(1); expect(cosine([1, 0], [0, 1])).toBeCloseTo(0); expect(cosine([0, 0], [1, 1])).toBe(0);
+  });
+  it('rejects non-local Ollama URLs and loads older saved settings with defaults', async () => {
+    const { Settings } = await import('../src/shared/schema.js');
+    const base = { provider: 'openai', model: 'gpt-4.1-mini', dailyRefresh: false, dailyRequestLimit: 30, dailyTokenLimit: 200000, aiConsent: false };
+    expect(Settings.parse(base).prefilter).toEqual(defaultPrefilter);
+    expect(() => Settings.parse({ ...base, prefilter: { ...defaultPrefilter, ollamaUrl: 'http://example.com:11434' } })).toThrow();
+    expect(Settings.parse({ ...base, prefilter: { ...defaultPrefilter, backend: 'ollama', ollamaUrl: 'http://127.0.0.1:11434' } }).prefilter.backend).toBe('ollama');
+  });
+  it('does not send jobs that violate a hard constraint to the LLM, but still ranks needs-review jobs', async () => {
+    let calls = 0;
+    const { repo, engine, sourceId } = await setup(async (...args) => { calls++; return validResponse(...args); });
+    await repo.update(s => {
+      s.preferences.location = { value: 'Singapore', hard: true }; s.preferences.workMode = { value: 'remote', hard: true };
+      ingest(s, sourceId, [incoming({ externalId: 'a', location: 'Berlin', url: 'https://example.com/a' }), incoming({ externalId: 'b', location: 'Singapore', url: 'https://example.com/b', title: 'Other Engineer' })], true);
+      recompute(s);
+    });
+    expect(repo.read().matches.map(m => m.eligibility).sort()).toEqual(['ineligible', 'needs-review']);
+    await engine.start(false); await engine.idle();
+    expect(calls).toBe(1);
+    const statuses = repo.read().rankings.map(r => r.status).sort();
+    expect(statuses).toEqual(['completed', 'pending']);
+  });
   it('preserves a saved result if the server stops before task completion is recorded', async () => {
     let calls = 0;
     const { repo, engine, sourceId } = await setup(async (...args) => { calls++; return validResponse(...args); });

@@ -12,9 +12,21 @@ export const Fact = z.strictObject({
 export type Fact = z.infer<typeof Fact>;
 export const Selection = z.strictObject({ provider: Provider, model: z.string().trim().min(1).max(120).regex(/^[a-zA-Z0-9._:-]+$/) });
 export type Selection = z.infer<typeof Selection>;
+// Job text is embedded locally, so Ollama must be on this machine: a remote URL would send resume facts elsewhere.
+const loopbackUrl = (value: string): boolean => {
+  try { const url = new URL(value); return url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname); } catch { return false; }
+};
+export const Prefilter = z.strictObject({
+  enabled: z.boolean(), topK: z.number().int().min(1).max(500), backend: z.enum(['transformers', 'ollama']),
+  ollamaUrl: z.string().max(200).refine(loopbackUrl, 'Use a localhost URL such as http://localhost:11434.'),
+  ollamaModel: z.string().trim().min(1).max(120).regex(/^[a-zA-Z0-9._:/-]+$/),
+});
+export type Prefilter = z.infer<typeof Prefilter>;
+export const defaultPrefilter: Prefilter = { enabled: true, topK: 25, backend: 'transformers', ollamaUrl: 'http://localhost:11434', ollamaModel: 'nomic-embed-text' };
 export const Settings = Selection.extend({
   dailyRefresh: z.boolean(), dailyRequestLimit: z.number().int().min(0).max(500),
   dailyTokenLimit: z.number().int().min(0).max(10_000_000), aiConsent: z.boolean(),
+  prefilter: Prefilter.default(defaultPrefilter),
 });
 export const PreferenceField = z.strictObject({ value: z.string().max(500), hard: z.boolean() });
 export const Preferences = z.strictObject({
@@ -61,7 +73,7 @@ export const Match = z.strictObject({
 });
 export type Match = z.infer<typeof Match>;
 export const Ranking = z.strictObject({
-  id: Id, jobId: Id, snapshotId: Id, status: z.enum(['pending', 'queued', 'running', 'completed', 'failed', 'interrupted']),
+  id: Id, jobId: Id, snapshotId: Id, status: z.enum(['pending', 'skipped', 'queued', 'running', 'completed', 'failed', 'interrupted']),
   selection: Selection.nullable(), profileVersion: z.number().int().nullable(), preferences: Preferences.nullable(),
   score: z.number().min(0).max(100).nullable(), summary: z.string().max(4000),
   strengths: z.array(z.strictObject({ factId: Id, factExcerpt: z.string().max(4000), jobExcerpt: z.string().max(4000), explanation: z.string().max(2000) })),
@@ -129,7 +141,7 @@ export type State = z.infer<typeof State>;
 export function initialState(): State {
   return State.parse({
     schemaVersion: 1, revision: 0, updatedAt: new Date().toISOString(),
-    settings: { provider: 'openai', model: 'gpt-4.1-mini', dailyRefresh: false, dailyRequestLimit: 30, dailyTokenLimit: 200000, aiConsent: false },
+    settings: { provider: 'openai', model: 'gpt-4.1-mini', dailyRefresh: false, dailyRequestLimit: 30, dailyTokenLimit: 200000, aiConsent: false, prefilter: defaultPrefilter },
     profileVersion: 0, facts: [], profileVersions: [],
     preferences: {
       version: 0, roles: { value: '', hard: false }, location: { value: '', hard: false },
